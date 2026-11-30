@@ -1,5 +1,6 @@
 """AvatarCam recording-driven prototype. Run with --help for entry points."""
 import argparse
+import json
 from collections import deque
 from io import BytesIO
 from pathlib import Path
@@ -35,7 +36,18 @@ def signature(samples):
     return np.append(bands - bands.mean(), loudness * 2)
 
 
-def fit(source, dest):
+def fit(source, dest, allowlist=None):
+    """Learn a profile from synchronized audio/video.
+
+    allowlist, if given, is an iterable of original paired-frame indices
+    (0-based, into the same per-frame sequence the profile is built from) to
+    keep. Frames not listed are dropped from both the audio features and the
+    video images before anything is saved, so a caller can exclude frames
+    where the subject's face/mouth is not usable (off-camera "workbench"
+    shots, clipped framing, severe blur, ...) without changing the on-disk
+    profile format. Omit it (default None) to keep the original, unfiltered
+    behaviour. Existing profiles saved without this option load unchanged.
+    """
     if dest.exists():
         raise ValueError("Choose a new profile filename")
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
@@ -48,10 +60,18 @@ def fit(source, dest):
         count = min(len(blocks), len(files))
         if count < FPS * 3 or abs(len(blocks) - len(files)) > FPS:
             raise ValueError("Need synchronized audio and video, at least three seconds")
-        features = np.stack([signature(b) for b in blocks[:count]])
+        blocks, files = blocks[:count], files[:count]
+        if allowlist is not None:
+            keep = sorted({i for i in allowlist if 0 <= i < count})
+            if len(keep) < FPS * 3:
+                raise ValueError("Allowlist leaves fewer than three seconds of paired frames")
+            blocks = blocks[keep]
+            files = [files[i] for i in keep]
+            count = len(keep)
+        features = np.stack([signature(b) for b in blocks])
         if features[:, -1].max() < 0.5:
             raise ValueError("Recording has no usable speech signal")
-        images = [p.read_bytes() for p in files[:count]]
+        images = [p.read_bytes() for p in files]
         offsets = np.cumsum([0] + list(map(len, images)))
         archive = folder / "profile.npz"
         np.savez(archive, version=1, features=features, offsets=offsets,
@@ -171,9 +191,14 @@ def main():
             cmd.add_argument(arg, type=Path)
         if name == "live":
             cmd.add_argument("--mic", type=int, help="sounddevice input index (default: AvatarCam setting)")
+        if name == "fit":
+            cmd.add_argument("--allowlist", type=Path, default=None,
+                              help="optional JSON file with a list of original paired-frame "
+                                   "indices to keep (e.g. from a face/mouth usability review)")
     args = parser.parse_args()
     if args.action == "fit":
-        fit(args.source, args.profile)
+        allowlist = json.loads(args.allowlist.read_text()) if args.allowlist else None
+        fit(args.source, args.profile, allowlist=allowlist)
     elif args.action == "compare":
         preview(args.profile, args.reference, args.output)
     else:

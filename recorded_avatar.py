@@ -36,7 +36,7 @@ def signature(samples):
     return np.append(bands - bands.mean(), loudness * 2)
 
 
-def fit(source, dest, allowlist=None):
+def fit(source, dest, allowlist=None, pose=False):
     """Learn a profile from synchronized audio/video.
 
     allowlist, if given, is an iterable of original paired-frame indices
@@ -47,6 +47,11 @@ def fit(source, dest, allowlist=None):
     shots, clipped framing, severe blur, ...) without changing the on-disk
     profile format. Omit it (default None) to keep the original, unfiltered
     behaviour. Existing profiles saved without this option load unchanged.
+
+    pose=True also stores each kept frame's face position/scale/angle (needs
+    face_alignment, enrollment only) so playback can prefer smooth head motion.
+    The original frame indices are always stored with an allowlist, so playback
+    knows which retained frames were truly adjacent in the recording.
     """
     if dest.exists():
         raise ValueError("Choose a new profile filename")
@@ -61,12 +66,14 @@ def fit(source, dest, allowlist=None):
         if count < FPS * 3 or abs(len(blocks) - len(files)) > FPS:
             raise ValueError("Need synchronized audio and video, at least three seconds")
         blocks, files = blocks[:count], files[:count]
+        source_index = np.arange(count)
         if allowlist is not None:
             keep = sorted({i for i in allowlist if 0 <= i < count})
             if len(keep) < FPS * 3:
                 raise ValueError("Allowlist leaves fewer than three seconds of paired frames")
             blocks = blocks[keep]
             files = [files[i] for i in keep]
+            source_index = np.array(keep)
             count = len(keep)
         features = np.stack([signature(b) for b in blocks])
         if features[:, -1].max() < 0.5:
@@ -74,8 +81,12 @@ def fit(source, dest, allowlist=None):
         images = [p.read_bytes() for p in files]
         offsets = np.cumsum([0] + list(map(len, images)))
         archive = folder / "profile.npz"
+        extra = {"source_index": source_index}
+        if pose:
+            from pose_features import extract
+            extra["pose"] = extract(images)
         np.savez(archive, version=1, features=features, offsets=offsets,
-                 jpeg=np.frombuffer(b"".join(images), dtype=np.uint8))
+                 jpeg=np.frombuffer(b"".join(images), dtype=np.uint8), **extra)
         # Exclusive creation avoids replacing a profile during concurrent enrollment.
         import shutil
         with archive.open("rb") as src, dest.open("xb") as out:
@@ -88,15 +99,38 @@ def fit(source, dest, allowlist=None):
     print(f"Learned {count} paired speech/video frames ({count/FPS:.1f}s)")
 
 
+POSE_WEIGHT = 0.1  # speech-cost units per pose-jump unit; modest, so a clear speech match still wins
+POSE_SCALES = np.array([0.25, 0.25, 0.15, 10.0, 0.25])  # a "just noticeable" step per pose column
+
+
+def pose_penalty(poses, current):
+    """Squared, capped pose distance from frame `current` to every frame.
+
+    No known pose for `current` means no penalty; an unknown candidate counts as one step."""
+    a, b = poses[current], poses
+    if np.isnan(a).any():
+        return np.zeros(len(b))
+    steps = np.stack([(b[:, 0] - a[0]) / a[2], (b[:, 1] - a[1]) / a[2],
+                      np.log(b[:, 2] / a[2]), b[:, 3] - a[3], b[:, 4] - a[4]], axis=1) / POSE_SCALES
+    return np.minimum(np.nan_to_num(np.sum(steps ** 2, axis=1), nan=1.0), 9.0)
+
+
 class Portrait:
-    def __init__(self, path):
+    def __init__(self, path, pose_weight=POSE_WEIGHT):
         with np.load(path, allow_pickle=False) as data:
             if int(data["version"]) != 1:
                 raise ValueError("Unknown profile format")
             self.features = data["features"]
             self.offsets = data["offsets"]
             self.jpeg = data["jpeg"]
-        self.previous = np.vstack((self.features[:1], self.features[:-1]))
+            # Optional fields: profiles saved before pose continuity omit them.
+            names = data.files
+            source = data["source_index"] if "source_index" in names else None
+            self.poses = data["pose"].astype(float) if "pose" in names else None
+        self.pose_weight = pose_weight
+        # Frame i-1 is a true predecessor only if no recording frames were dropped between.
+        self.joined = np.ones(len(self.features), bool) if source is None else np.append(False, np.diff(source) == 1)
+        self.previous = np.where(self.joined[:, None], np.vstack((self.features[:1], self.features[:-1])), self.features)
         self.last_sound = None
         self.index = int(np.argmin(self.features[:, -1]))
         self.size = None
@@ -107,10 +141,16 @@ class Portrait:
         cost = np.mean((self.features - sound) ** 2, axis=1)
         if self.last_sound is not None:
             cost += 0.35 * np.mean((self.previous - self.last_sound) ** 2, axis=1)
+        if self.poses is not None and self.pose_weight:
+            cost += self.pose_weight * pose_penalty(self.poses, self.index)
         following = (self.index + 1) % len(cost)
         best = int(np.argmin(cost))
         # Prefer continuous recorded motion when its acoustic match is comparable.
-        self.index = following if cost[following] <= cost[best] * 1.25 + 0.25 else best
+        # A retained frame after a dropped gap is not a continuation of the recording.
+        if self.joined[following] and cost[following] <= cost[best] * 1.25 + 0.25:
+            self.index = following
+        else:
+            self.index = best
         self.last_sound = sound
 
     def frame(self, size):
@@ -123,10 +163,10 @@ class Portrait:
         return self.cached
 
 
-def preview(profile, reference, output):
+def preview(profile, reference, output, pose_weight=POSE_WEIGHT, trace=None):
     if output.exists():
         raise ValueError("Choose a new output filename")
-    model = Portrait(profile)
+    model = Portrait(profile, pose_weight)
     blocks = audio_blocks(reference, 90)
     if not len(blocks):
         raise ValueError("Empty evaluation audio")
@@ -137,15 +177,19 @@ def preview(profile, reference, output):
                "-map", "0:v", "-map", "1:a:0", "-c:v", "libx264", "-pix_fmt", "yuv420p",
                "-c:a", "aac", "-shortest", str(path)]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        chosen = []
         try:
             with proc.stdin as pipe:
                 for block in blocks:
                     model.select(block)
+                    chosen.append(model.index)
                     pipe.write(model.frame((640, 480)).tobytes())
         finally:
             status = proc.wait()
         if status:
             raise RuntimeError("Preview encoder failed")
+        if trace:
+            trace.write_text(json.dumps(chosen))
         # ffmpeg -n preserves an existing comparison on a repeated run.
         ffmpeg("-n", "-i", reference, "-i", path, "-filter_complex",
                "[0:v]fps=20,scale=640:480:force_original_aspect_ratio=decrease,pad=640:480:(ow-iw)/2:(oh-ih)/2,setsar=1[r];[r][1:v]hstack=shortest=1[v]",
@@ -191,16 +235,22 @@ def main():
             cmd.add_argument(arg, type=Path)
         if name == "live":
             cmd.add_argument("--mic", type=int, help="sounddevice input index (default: AvatarCam setting)")
+        if name == "compare":
+            cmd.add_argument("--pose-weight", type=float, default=POSE_WEIGHT,
+                             help="head-motion continuity strength (0 disables; needs a profile fitted with --pose)")
+            cmd.add_argument("--trace", type=Path, default=None, help="write chosen profile frame indices as JSON")
         if name == "fit":
+            cmd.add_argument("--pose", action="store_true",
+                             help="store face pose per frame for smoother head motion (needs face_alignment)")
             cmd.add_argument("--allowlist", type=Path, default=None,
                               help="optional JSON file with a list of original paired-frame "
                                    "indices to keep (e.g. from a face/mouth usability review)")
     args = parser.parse_args()
     if args.action == "fit":
         allowlist = json.loads(args.allowlist.read_text()) if args.allowlist else None
-        fit(args.source, args.profile, allowlist=allowlist)
+        fit(args.source, args.profile, allowlist=allowlist, pose=args.pose)
     elif args.action == "compare":
-        preview(args.profile, args.reference, args.output)
+        preview(args.profile, args.reference, args.output, args.pose_weight, args.trace)
     else:
         live(args.profile, args.mic)
 

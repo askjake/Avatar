@@ -1,0 +1,35 @@
+# Recording-trained AvatarCam
+
+Make two private recordings with the same headset, camera position and lighting. For enrollment, record 30–60 seconds of varied speech, a few pauses and natural blinks. Face the camera and keep your head centered and fairly still. For evaluation, make a different 10–20 second take. Say “Buy my blue bike,” “five vivid views,” and a normal stand-up update. Include two quiet seconds. Both files need camera video with synchronized microphone audio. Store recordings, profiles and checkpoints outside the AvatarCam repository. A profile contains recoverable images of you.
+
+## Windows live prototype
+
+Use the existing AvatarCam venv with NumPy, Pillow, sounddevice and pyvirtualcam, FFmpeg on PATH, and the existing OBS Virtual Camera driver. Run from the feature checkout. Example PowerShell commands using a private folder that already exists:
+
+```powershell
+$py = 'C:\Users\jacob.montgomery\Documents\Avatar\.venv\Scripts\python.exe'
+$p = "$env:USERPROFILE\Videos\AvatarTrial"
+& $py recorded_avatar.py fit "$p\training.mp4" "$p\jake.npz"
+& $py recorded_avatar.py compare "$p\jake.npz" "$p\heldout.mp4" "$p\comparison.mp4"
+& $py recorded_avatar.py live "$p\jake.npz"
+```
+
+For live mode, quit the existing AvatarCam tray instance first, select OBS Virtual Camera in Meet, and use the G733 as Meet's mic. The prototype reads the mic setting from the config next to its own checkout. On a separate worktree, select the headset explicitly with `live PROFILE --mic INDEX`. List devices with `& $py -m sounddevice`. Ctrl+C releases the camera, then launch the regular desktop shortcut.
+
+The CPU renderer stores actual enrollment frames and learns their paired audio spectra. Every 50 ms it considers the current and previous sound and favors continuous footage among close matches. A different head angle or lighting across neighboring matches can cause visible jumps. The live loop discards stale mic blocks when rendering falls behind. It uses no neural weights. The two-column comparison shows the held-out reference on the left, generated motion on the right and a single speech track.
+
+## Personalized neural prototype on the 3090
+
+Set up a dedicated checkout and Conda environment following the [official MimicTalk installation and model instructions](https://github.com/yerfor/MimicTalk#environment-installation), including its base checkpoints, third-party models and Linux FFmpeg. Use a private checkout dedicated to the experiment because upstream writes personal data to data/raw, data/processed and checkpoints_mimictalk. Confirm model terms for the intended use. Activate the environment and run:
+
+```bash
+python /path/to/Avatar/mimictalk_trial.py /path/to/MimicTalk /private/training.mp4 /private/heldout.mp4
+```
+
+The runner center-crops training footage to 512 square and fits the personal checkpoint for 2,000 updates. It drives inference with up to 30 seconds of held-out audio. The reference video's face is used only when composing the final comparison. The printed trial folder contains the checkpoint, generated clip and comparison.mp4; each run creates a new identity. This is file-based inference. The Windows live command uses its own recording-based model.
+
+## Evaluate
+
+Compare the same held-out take for both engines. Watch individual closures on B/M/P, lip-to-teeth contact on F/V, stillness in pauses, and jumps of the eyes or head. To measure timing for a visible closure, advance the two-column clip frame by frame and subtract the reference closure frame from the generated closure frame. Multiply by 50 ms for the CPU comparison or 40 ms for the neural one. Positive is late. Check several events and mark missing closures separately. A matching container duration alone says nothing about articulation.
+
+For the live path, test from a second Meet client, record a private call with consent and inspect lip releases against the received audio waveform. Initial goals are 20 fps, no accumulated drift, and absolute offset below 150 ms. Report observed numbers and your likeness judgment separately for each mode.

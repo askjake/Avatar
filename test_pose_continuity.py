@@ -82,6 +82,39 @@ class PoseContinuityTest(unittest.TestCase):
             near.select(self.tone)
             self.assertEqual(near.index, 1)  # genuine neighbour is followed
 
+    def test_frontal_never_selects_a_profile_view(self):
+        features = [signature(np.zeros(HOP)), signature(self.other)] + [signature(self.tone)] * 8
+        poses = [pose(yaw=0.8), pose(yaw=-0.6)] + [pose()] * 8
+        with tempfile.TemporaryDirectory() as directory:
+            path = profile(directory, features, poses, source=list(range(10)))
+            model = Portrait(path, frontal=True)
+            self.assertGreaterEqual(model.index, 2)
+            model.index = 9
+            for sound in (np.zeros(HOP), self.other, self.tone):
+                model.select(sound)
+                self.assertGreaterEqual(model.index, 2)
+
+    def test_frontal_requires_enough_valid_pose_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            features = [signature(self.tone)] * 8
+            with self.assertRaisesRegex(ValueError, "fitted with --pose"):
+                Portrait(profile(directory, features), frontal=True)
+            poses = [pose()] * 7 + [pose(yaw=np.nan)]
+            with self.assertRaisesRegex(ValueError, "Only 7 near-frontal frames"):
+                Portrait(profile(directory, features, poses), frontal=True)
+
+    def test_continuous_plays_real_runs_without_crossing_gaps(self):
+        features = [signature(self.tone)] * 12
+        source = [*range(6), *range(20, 26)]
+        with tempfile.TemporaryDirectory() as directory:
+            model = Portrait(profile(directory, features, source=source), continuous=True)
+            chosen = []
+            for _ in range(18):
+                model.select(self.tone)
+                chosen.append(source[model.index])
+            for start in (0, 6, 12):
+                self.assertTrue(np.all(np.diff(chosen[start:start + 6]) == 1))
+
     def test_legacy_profile_without_extra_fields(self):
         with tempfile.TemporaryDirectory() as d:
             model = Portrait(profile(d, [signature(self.tone)] * 2))

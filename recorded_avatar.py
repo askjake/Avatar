@@ -99,6 +99,10 @@ def fit(source, dest, allowlist=None, pose=False):
     print(f"Learned {count} paired speech/video frames ({count/FPS:.1f}s)")
 
 
+FRONTAL_MAX_YAW = 0.20  # normalized nose offset, not an angle in degrees
+FRONTAL_MAX_ROLL = 15.0
+FRONTAL_MIN_FRAMES = 8
+
 POSE_WEIGHT = 0.1  # speech-cost units per pose-jump unit; modest, so a clear speech match still wins
 POSE_SCALES = np.array([0.25, 0.25, 0.15, 10.0, 0.25])  # a "just noticeable" step per pose column
 
@@ -116,7 +120,7 @@ def pose_penalty(poses, current):
 
 
 class Portrait:
-    def __init__(self, path, pose_weight=POSE_WEIGHT):
+    def __init__(self, path, pose_weight=POSE_WEIGHT, *, frontal=False, continuous=False):
         with np.load(path, allow_pickle=False) as data:
             if int(data["version"]) != 1:
                 raise ValueError("Unknown profile format")
@@ -127,23 +131,57 @@ class Portrait:
             names = data.files
             source = data["source_index"] if "source_index" in names else None
             self.poses = data["pose"].astype(float) if "pose" in names else None
+        self.eligible = np.ones(len(self.features), dtype=bool)
+        if frontal:
+            if self.poses is None:
+                raise ValueError("Front-facing mode requires a profile fitted with --pose")
+            self.eligible = (np.isfinite(self.poses).all(axis=1)
+                             & (self.poses[:, 2] > 0)
+                             & (np.abs(self.poses[:, 3]) <= FRONTAL_MAX_ROLL)
+                             & (np.abs(self.poses[:, 4]) <= FRONTAL_MAX_YAW))
+            count = np.count_nonzero(self.eligible)
+            if count < FRONTAL_MIN_FRAMES:
+                raise ValueError(f"Only {count} near-frontal frames in this profile. "
+                                 "Enroll with a longer camera-facing recording.")
+            print(f"Front-facing mode: {count}/{len(self.features)} frames available", flush=True)
         self.pose_weight = pose_weight
         # Frame i-1 is a true predecessor only if no recording frames were dropped between.
         self.joined = np.ones(len(self.features), bool) if source is None else np.append(False, np.diff(source) == 1)
         self.previous = np.where(self.joined[:, None], np.vstack((self.features[:1], self.features[:-1])), self.features)
+        self.continuous = continuous
+        self.remaining = 0
+        # Number of eligible, consecutive recording frames available from each start.
+        self.run_length = self.eligible.astype(int)
+        if continuous:
+            for i in range(len(self.features) - 2, -1, -1):
+                if self.eligible[i] and self.joined[i + 1]:
+                    self.run_length[i] += self.run_length[i + 1]
+            self.segment = min(8, int(self.run_length.max()))
+            self.quiet = float(np.percentile(self.features[self.eligible, -1], 15))
         self.last_sound = None
-        self.index = int(np.argmin(self.features[:, -1]))
+        self.index = int(np.argmin(np.where(self.eligible, self.features[:, -1], np.inf)))
         self.size = None
         self.cached = None
 
     def select(self, samples):
         sound = signature(samples)
+        if self.continuous and self.remaining:
+            # End a borrowed gesture early at a clear speech/pause transition.
+            if (sound[-1] <= self.quiet) == (self.last_sound[-1] <= self.quiet):
+                self.index += 1
+                self.remaining -= 1
+                self.last_sound = sound
+                return
+            self.remaining = 0
         cost = np.mean((self.features - sound) ** 2, axis=1)
         if self.last_sound is not None:
             cost += 0.35 * np.mean((self.previous - self.last_sound) ** 2, axis=1)
         if self.poses is not None and self.pose_weight:
             cost += self.pose_weight * pose_penalty(self.poses, self.index)
+        cost[~self.eligible] = np.inf
         following = (self.index + 1) % len(cost)
+        if self.continuous:
+            cost[self.run_length < self.segment] = np.inf
         best = int(np.argmin(cost))
         # Prefer continuous recorded motion when its acoustic match is comparable.
         # A retained frame after a dropped gap is not a continuation of the recording.
@@ -151,6 +189,8 @@ class Portrait:
             self.index = following
         else:
             self.index = best
+        if self.continuous:
+            self.remaining = self.segment - 1
         self.last_sound = sound
 
     def frame(self, size):
@@ -163,10 +203,10 @@ class Portrait:
         return self.cached
 
 
-def preview(profile, reference, output, pose_weight=POSE_WEIGHT, trace=None):
+def preview(profile, reference, output, pose_weight=POSE_WEIGHT, trace=None, *, frontal=False, continuous=False):
     if output.exists():
         raise ValueError("Choose a new output filename")
-    model = Portrait(profile, pose_weight)
+    model = Portrait(profile, pose_weight, frontal=frontal, continuous=continuous)
     blocks = audio_blocks(reference, 90)
     if not len(blocks):
         raise ValueError("Empty evaluation audio")
@@ -197,13 +237,13 @@ def preview(profile, reference, output, pose_weight=POSE_WEIGHT, trace=None):
                "-c:a", "copy", "-shortest", output)
 
 
-def live(profile, mic):
+def live(profile, mic, *, frontal=False, continuous=False):
     import sounddevice as sd
     import pyvirtualcam
     from avatar_renderer import W, H
     from config import load_config
 
-    model = Portrait(profile)
+    model = Portrait(profile, frontal=frontal, continuous=continuous)
     device = mic if mic is not None else load_config()["mic_device"]
     rate = int(sd.query_devices(device, "input")["default_samplerate"])
     latest = deque(maxlen=1)
@@ -233,6 +273,11 @@ def main():
         cmd = sub.add_parser(name)
         for arg in args:
             cmd.add_argument(arg, type=Path)
+        if name in ("live", "compare"):
+            cmd.add_argument("--continuous", action="store_true",
+                             help="play short consecutive source segments at normal speed")
+            cmd.add_argument("--frontal", action="store_true",
+                             help="use only near-frontal frames from a pose-enabled profile")
         if name == "live":
             cmd.add_argument("--mic", type=int, help="sounddevice input index (default: AvatarCam setting)")
         if name == "compare":
@@ -250,9 +295,9 @@ def main():
         allowlist = json.loads(args.allowlist.read_text()) if args.allowlist else None
         fit(args.source, args.profile, allowlist=allowlist, pose=args.pose)
     elif args.action == "compare":
-        preview(args.profile, args.reference, args.output, args.pose_weight, args.trace)
+        preview(args.profile, args.reference, args.output, args.pose_weight, args.trace, frontal=args.frontal, continuous=args.continuous)
     else:
-        live(args.profile, args.mic)
+        live(args.profile, args.mic, frontal=args.frontal, continuous=args.continuous)
 
 
 if __name__ == "__main__":

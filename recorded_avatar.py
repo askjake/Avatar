@@ -102,6 +102,11 @@ def fit(source, dest, allowlist=None, pose=False):
 FRONTAL_MAX_YAW = 0.20  # normalized nose offset, not an angle in degrees
 FRONTAL_MAX_ROLL = 15.0
 FRONTAL_MIN_FRAMES = 8
+# Silence gate: a block this quiet (signature loudness; about -54 dBFS) for SILENCE_HOLD blocks
+# in a row holds one resting frame instead of stepping through recorded speech.
+SILENCE_LEVEL = 0.3
+SILENCE_HOLD = 3
+IDLE_MIN_FRAMES = 40  # shortest quiet recording worth looping as the idle face (2 s)
 
 POSE_WEIGHT = 0.1  # speech-cost units per pose-jump unit; modest, so a clear speech match still wins
 POSE_SCALES = np.array([0.25, 0.25, 0.15, 10.0, 0.25])  # a "just noticeable" step per pose column
@@ -120,7 +125,7 @@ def pose_penalty(poses, current):
 
 
 class Portrait:
-    def __init__(self, path, pose_weight=POSE_WEIGHT, *, frontal=False, continuous=False):
+    def __init__(self, path, pose_weight=POSE_WEIGHT, *, frontal=False, continuous=False, gate_silence=False):
         with np.load(path, allow_pickle=False) as data:
             if int(data["version"]) != 1:
                 raise ValueError("Unknown profile format")
@@ -162,9 +167,73 @@ class Portrait:
         self.index = int(np.argmin(np.where(self.eligible, self.features[:, -1], np.inf)))
         self.size = None
         self.cached = None
+        self.gate = gate_silence
+        self.silent = 0
+        self.rest = None
+        self.idle = None
+        self.idle_pos = 0
+        if gate_silence:
+            self.rest = self._rest_frame()
+            self.idle = self._idle_clip()
+            self.index = int(self.idle[0])
+            if len(self.idle) > 1:
+                print(f"Silence gate: idle clip of recording frames {int(self.idle.min())}-{int(self.idle.max())} "
+                      f"({len(self.idle) / FPS:.1f}s, played forward then back)", flush=True)
+            else:
+                print(f"Silence gate: resting frame {self.rest}", flush=True)
+
+    def _rest_frame(self):
+        """A frame inside a sustained pause, nearest the typical head pose."""
+        loud = self.features[:, -1]
+        pad = np.pad(loud, 2, mode="edge")
+        around = np.max([pad[k:k + len(loud)] for k in range(5)], axis=0)
+        pool = np.flatnonzero(self.eligible & (around <= SILENCE_LEVEL))
+        if not len(pool):
+            return int(np.argmin(np.where(self.eligible, loud, np.inf)))
+        if self.poses is None:
+            return int(pool[np.argmin(loud[pool])])
+        typical = np.nanmedian(self.poses[self.eligible], axis=0)
+        gap = (self.poses[pool] - typical) / POSE_SCALES
+        return int(pool[np.argmin(np.nansum(gap ** 2, axis=1))])
+
+    def _idle_clip(self):
+        """Longest quiet stretch of real, consecutive recording, played forward then back.
+
+        Keeps the blinks and small head and gaze drift of a real pause. Too short a pause
+        falls back to one resting frame."""
+        quiet = self.eligible & (self.features[:, -1] <= SILENCE_LEVEL)
+        best, start = (0, 0), None
+        for i in range(len(quiet) + 1):
+            alive = i < len(quiet) and quiet[i] and (start is None or self.joined[i])
+            if alive and start is None:
+                start = i
+            elif not alive and start is not None:
+                if i - start > best[1] - best[0]:
+                    best = (start, i)
+                start = i if i < len(quiet) and quiet[i] else None
+        first, end = best
+        if end - first < IDLE_MIN_FRAMES:
+            return np.array([self.rest])
+        run = np.arange(first, end)
+        return np.concatenate([run, run[-2:0:-1]])
+
+    def _start_idle(self):
+        """Enter the idle clip at the frame whose head pose is nearest the current one."""
+        self.idle_pos = 0
+        if len(self.idle) > 1 and self.poses is not None:
+            self.idle_pos = int(np.argmin(pose_penalty(self.poses, self.index)[self.idle]))
 
     def select(self, samples):
         sound = signature(samples)
+        if self.gate:
+            self.silent = self.silent + 1 if sound[-1] <= SILENCE_LEVEL else 0
+            if self.silent >= SILENCE_HOLD:
+                if self.silent == SILENCE_HOLD:
+                    self._start_idle()
+                self.index = int(self.idle[self.idle_pos % len(self.idle)])
+                self.idle_pos += 1
+                self.remaining, self.last_sound = 0, sound
+                return
         if self.continuous and self.remaining:
             # End a borrowed gesture early at a clear speech/pause transition.
             if (sound[-1] <= self.quiet) == (self.last_sound[-1] <= self.quiet):
@@ -203,10 +272,11 @@ class Portrait:
         return self.cached
 
 
-def preview(profile, reference, output, pose_weight=POSE_WEIGHT, trace=None, *, frontal=False, continuous=False):
+def preview(profile, reference, output, pose_weight=POSE_WEIGHT, trace=None, *, frontal=False, continuous=False,
+            gate_silence=False):
     if output.exists():
         raise ValueError("Choose a new output filename")
-    model = Portrait(profile, pose_weight, frontal=frontal, continuous=continuous)
+    model = Portrait(profile, pose_weight, frontal=frontal, continuous=continuous, gate_silence=gate_silence)
     blocks = audio_blocks(reference, 90)
     if not len(blocks):
         raise ValueError("Empty evaluation audio")
@@ -237,13 +307,13 @@ def preview(profile, reference, output, pose_weight=POSE_WEIGHT, trace=None, *, 
                "-c:a", "copy", "-shortest", output)
 
 
-def live(profile, mic, *, frontal=False, continuous=False):
+def live(profile, mic, *, frontal=False, continuous=False, gate_silence=False):
     import sounddevice as sd
     import pyvirtualcam
     from avatar_renderer import W, H
     from config import load_config
 
-    model = Portrait(profile, frontal=frontal, continuous=continuous)
+    model = Portrait(profile, frontal=frontal, continuous=continuous, gate_silence=gate_silence)
     device = mic if mic is not None else load_config()["mic_device"]
     rate = int(sd.query_devices(device, "input")["default_samplerate"])
     latest = deque(maxlen=1)
@@ -276,6 +346,8 @@ def main():
         if name in ("live", "compare"):
             cmd.add_argument("--continuous", action="store_true",
                              help="play short consecutive source segments at normal speed")
+            cmd.add_argument("--gate-silence", action="store_true",
+                             help="hold one resting frame during silence instead of stepping through speech")
             cmd.add_argument("--frontal", action="store_true",
                              help="use only near-frontal frames from a pose-enabled profile")
         if name == "live":
@@ -295,9 +367,11 @@ def main():
         allowlist = json.loads(args.allowlist.read_text()) if args.allowlist else None
         fit(args.source, args.profile, allowlist=allowlist, pose=args.pose)
     elif args.action == "compare":
-        preview(args.profile, args.reference, args.output, args.pose_weight, args.trace, frontal=args.frontal, continuous=args.continuous)
+        preview(args.profile, args.reference, args.output, args.pose_weight, args.trace, frontal=args.frontal, continuous=args.continuous,
+                gate_silence=args.gate_silence)
     else:
-        live(args.profile, args.mic, frontal=args.frontal, continuous=args.continuous)
+        live(args.profile, args.mic, frontal=args.frontal, continuous=args.continuous,
+             gate_silence=args.gate_silence)
 
 
 if __name__ == "__main__":

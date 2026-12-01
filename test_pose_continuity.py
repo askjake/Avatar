@@ -115,6 +115,63 @@ class PoseContinuityTest(unittest.TestCase):
             for start in (0, 6, 12):
                 self.assertTrue(np.all(np.diff(chosen[start:start + 6]) == 1))
 
+    def test_silence_gate_holds_a_resting_frame_and_leaves_on_speech(self):
+        silent = signature(np.zeros(HOP))
+        features = [silent] * 6 + [signature(self.tone)] * 6
+        poses = [pose(roll=r) for r in (9, 9, 0, 0, 1, 9)] + [pose()] * 6
+        quiet_hiss = 0.0014 * np.sin(2 * np.pi * 300 * np.arange(HOP) / RATE)  # about -57 dBFS
+        with tempfile.TemporaryDirectory() as directory:
+            path = profile(directory, features, poses, source=list(range(12)))
+            model = Portrait(path, gate_silence=True)
+            self.assertIn(model.rest, (2, 3))  # inside the pause, nearest the typical head pose
+            for block in (np.zeros(HOP), quiet_hiss):
+                model.index = 9
+                chosen = []
+                for _ in range(8):
+                    model.select(block)
+                    chosen.append(model.index)
+                self.assertEqual(set(chosen[2:]), {model.rest})
+            model.select(self.tone)
+            self.assertGreaterEqual(model.index, 6)
+            # Off by default: silence still follows the recording as before.
+            plain = Portrait(path)
+            self.assertIsNone(plain.rest)
+
+    def test_silence_gate_stops_continuous_playback_in_silence(self):
+        features = [signature(np.zeros(HOP))] * 6 + [signature(self.tone)] * 10
+        with tempfile.TemporaryDirectory() as directory:
+            path = profile(directory, features, source=list(range(16)))
+            model = Portrait(path, continuous=True, gate_silence=True)
+            model.select(self.tone)
+            self.assertGreater(model.remaining, 0)
+            for _ in range(5):
+                model.select(np.zeros(HOP))
+            self.assertEqual((model.index, model.remaining), (model.rest, 0))
+
+    def test_idle_plays_a_real_quiet_stretch_back_and_forth(self):
+        features = [signature(np.zeros(HOP))] * 60 + [signature(self.tone)] * 10
+        with tempfile.TemporaryDirectory() as directory:
+            path = profile(directory, features, [pose()] * 70, source=list(range(70)))
+            model = Portrait(path, gate_silence=True)
+            self.assertEqual(len(model.idle), 118)  # 60 forward, 58 back
+            chosen = []
+            for _ in range(130):
+                model.select(np.zeros(HOP))
+                chosen.append(model.index)
+            idle = chosen[2:]  # the gate engages on the third quiet block
+            self.assertTrue(all(i < 60 for i in idle))
+            self.assertTrue(np.all(np.abs(np.diff(idle[:117])) == 1))  # real neighbours only, no pops
+            self.assertGreater(len(set(idle)), 50)
+            model.select(self.tone)
+            self.assertGreaterEqual(model.index, 60)
+
+    def test_idle_never_crosses_a_gap_in_the_recording(self):
+        features = [signature(np.zeros(HOP))] * 70
+        source = [*range(20), *range(40, 90)]  # 20 + 50 quiet frames, split by a gap
+        with tempfile.TemporaryDirectory() as directory:
+            model = Portrait(profile(directory, features, [pose()] * 70, source=source), gate_silence=True)
+            self.assertEqual((int(model.idle.min()), int(model.idle.max())), (20, 69))  # the 50-frame run only
+
     def test_legacy_profile_without_extra_fields(self):
         with tempfile.TemporaryDirectory() as d:
             model = Portrait(profile(d, [signature(self.tone)] * 2))

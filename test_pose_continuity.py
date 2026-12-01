@@ -152,7 +152,7 @@ class PoseContinuityTest(unittest.TestCase):
         features = [signature(np.zeros(HOP))] * 60 + [signature(self.tone)] * 10
         with tempfile.TemporaryDirectory() as directory:
             path = profile(directory, features, [pose()] * 70, source=list(range(70)))
-            model = Portrait(path, gate_silence=True)
+            model = Portrait(path, gate_silence=True, idle_slow=1)
             self.assertEqual(len(model.idle), 118)  # 60 forward, 58 back
             chosen = []
             for _ in range(130):
@@ -171,6 +171,25 @@ class PoseContinuityTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             model = Portrait(profile(directory, features, [pose()] * 70, source=source), gate_silence=True)
             self.assertEqual((int(model.idle.min()), int(model.idle.max())), (20, 69))  # the 50-frame run only
+
+    def test_idle_picks_the_calmest_window_and_can_play_slower(self):
+        features = [signature(np.zeros(HOP))] * 200
+        poses = [pose(roll=8 * (-1) ** i) for i in range(100)] + [pose()] * 100  # first half fidgets
+        with tempfile.TemporaryDirectory() as directory:
+            path = profile(directory, features, poses, source=list(range(200)))
+            model = Portrait(path, gate_silence=True, idle_window=80, idle_slow=1)
+            self.assertGreaterEqual(int(model.idle.min()), 100)
+            self.assertEqual(int(model.idle.max()) - int(model.idle.min()), 79)
+            whole = Portrait(path, gate_silence=True, idle_window=0)
+            self.assertEqual((int(whole.idle.min()), int(whole.idle.max())), (0, 199))
+        with tempfile.TemporaryDirectory() as directory:
+            path = profile(directory, [signature(np.zeros(HOP))] * 60, source=list(range(60)))
+            model = Portrait(path, gate_silence=True, idle_slow=2)
+            chosen = []
+            for _ in range(12):
+                model.select(np.zeros(HOP))
+                chosen.append(model.index)
+            self.assertEqual(chosen[2:8], [0, 0, 1, 1, 2, 2])  # each recorded frame shown twice
 
     def test_legacy_profile_without_extra_fields(self):
         with tempfile.TemporaryDirectory() as d:

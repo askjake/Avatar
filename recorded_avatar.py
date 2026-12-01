@@ -107,6 +107,8 @@ FRONTAL_MIN_FRAMES = 8
 SILENCE_LEVEL = 0.3
 SILENCE_HOLD = 3
 IDLE_MIN_FRAMES = 40  # shortest quiet recording worth looping as the idle face (2 s)
+IDLE_WINDOW = 80      # idle clip length in recording frames (4 s); 0 = use the whole longest quiet stretch
+IDLE_SLOW = 1.5       # display ticks per idle recording frame; above 1 slows blinks and head drift
 
 POSE_WEIGHT = 0.1  # speech-cost units per pose-jump unit; modest, so a clear speech match still wins
 POSE_SCALES = np.array([0.25, 0.25, 0.15, 10.0, 0.25])  # a "just noticeable" step per pose column
@@ -125,7 +127,8 @@ def pose_penalty(poses, current):
 
 
 class Portrait:
-    def __init__(self, path, pose_weight=POSE_WEIGHT, *, frontal=False, continuous=False, gate_silence=False):
+    def __init__(self, path, pose_weight=POSE_WEIGHT, *, frontal=False, continuous=False, gate_silence=False,
+                 idle_window=IDLE_WINDOW, idle_slow=IDLE_SLOW):
         with np.load(path, allow_pickle=False) as data:
             if int(data["version"]) != 1:
                 raise ValueError("Unknown profile format")
@@ -168,6 +171,8 @@ class Portrait:
         self.size = None
         self.cached = None
         self.gate = gate_silence
+        self.idle_window = int(idle_window)
+        self.idle_slow = max(float(idle_slow), 1.0)
         self.silent = 0
         self.rest = None
         self.idle = None
@@ -196,24 +201,39 @@ class Portrait:
         gap = (self.poses[pool] - typical) / POSE_SCALES
         return int(pool[np.argmin(np.nansum(gap ** 2, axis=1))])
 
-    def _idle_clip(self):
-        """Longest quiet stretch of real, consecutive recording, played forward then back.
+    def _calm(self, first, end):
+        """How busy the head is over recording frames [first, end): spread plus frame-to-frame motion."""
+        p = self.poses[first:end]
+        steps = np.stack([(p[:, 0] - p[:, 0].mean()) / p[:, 2].mean(), (p[:, 1] - p[:, 1].mean()) / p[:, 2].mean(),
+                          np.log(p[:, 2] / p[:, 2].mean()), p[:, 3] - p[:, 3].mean(),
+                          p[:, 4] - p[:, 4].mean()], axis=1) / POSE_SCALES
+        busy = np.sqrt((steps ** 2).sum(axis=1)).mean() + np.abs(np.diff(steps, axis=0)).sum(axis=1).mean()
+        return float(busy) if np.isfinite(busy) else np.inf
 
-        Keeps the blinks and small head and gaze drift of a real pause. Too short a pause
-        falls back to one resting frame."""
+    def _idle_clip(self):
+        """The calmest short stretch of real, consecutive quiet recording, played forward then back.
+
+        Keeps the blinks and small head and gaze drift of a real pause, without the busiest parts.
+        Without pose data, or with idle_window=0, the longest quiet stretch is used whole. Too short
+        a pause falls back to one resting frame."""
         quiet = self.eligible & (self.features[:, -1] <= SILENCE_LEVEL)
-        best, start = (0, 0), None
+        runs, start = [], None
         for i in range(len(quiet) + 1):
             alive = i < len(quiet) and quiet[i] and (start is None or self.joined[i])
             if alive and start is None:
                 start = i
             elif not alive and start is not None:
-                if i - start > best[1] - best[0]:
-                    best = (start, i)
+                runs.append((start, i))
                 start = i if i < len(quiet) and quiet[i] else None
-        first, end = best
-        if end - first < IDLE_MIN_FRAMES:
+        runs = [r for r in runs if r[1] - r[0] >= IDLE_MIN_FRAMES]
+        if not runs:
             return np.array([self.rest])
+        window = self.idle_window
+        windows = [(a, a + window) for first, end in runs for a in range(first, end - window + 1, 5)] if window else []
+        if windows and self.poses is not None:
+            first, end = min(windows, key=lambda w: self._calm(*w))
+        else:
+            first, end = max(runs, key=lambda r: r[1] - r[0])
         run = np.arange(first, end)
         return np.concatenate([run, run[-2:0:-1]])
 
@@ -230,8 +250,8 @@ class Portrait:
             if self.silent >= SILENCE_HOLD:
                 if self.silent == SILENCE_HOLD:
                     self._start_idle()
-                self.index = int(self.idle[self.idle_pos % len(self.idle)])
-                self.idle_pos += 1
+                self.index = int(self.idle[int(self.idle_pos) % len(self.idle)])
+                self.idle_pos += 1.0 / self.idle_slow
                 self.remaining, self.last_sound = 0, sound
                 return
         if self.continuous and self.remaining:
@@ -273,10 +293,11 @@ class Portrait:
 
 
 def preview(profile, reference, output, pose_weight=POSE_WEIGHT, trace=None, *, frontal=False, continuous=False,
-            gate_silence=False):
+            gate_silence=False, idle_window=IDLE_WINDOW, idle_slow=IDLE_SLOW):
     if output.exists():
         raise ValueError("Choose a new output filename")
-    model = Portrait(profile, pose_weight, frontal=frontal, continuous=continuous, gate_silence=gate_silence)
+    model = Portrait(profile, pose_weight, frontal=frontal, continuous=continuous, gate_silence=gate_silence,
+                     idle_window=idle_window, idle_slow=idle_slow)
     blocks = audio_blocks(reference, 90)
     if not len(blocks):
         raise ValueError("Empty evaluation audio")
@@ -307,13 +328,15 @@ def preview(profile, reference, output, pose_weight=POSE_WEIGHT, trace=None, *, 
                "-c:a", "copy", "-shortest", output)
 
 
-def live(profile, mic, *, frontal=False, continuous=False, gate_silence=False):
+def live(profile, mic, *, frontal=False, continuous=False, gate_silence=False,
+         idle_window=IDLE_WINDOW, idle_slow=IDLE_SLOW):
     import sounddevice as sd
     import pyvirtualcam
     from avatar_renderer import W, H
     from config import load_config
 
-    model = Portrait(profile, frontal=frontal, continuous=continuous, gate_silence=gate_silence)
+    model = Portrait(profile, frontal=frontal, continuous=continuous, gate_silence=gate_silence,
+                     idle_window=idle_window, idle_slow=idle_slow)
     device = mic if mic is not None else load_config()["mic_device"]
     rate = int(sd.query_devices(device, "input")["default_samplerate"])
     latest = deque(maxlen=1)
@@ -346,6 +369,10 @@ def main():
         if name in ("live", "compare"):
             cmd.add_argument("--continuous", action="store_true",
                              help="play short consecutive source segments at normal speed")
+            cmd.add_argument("--idle-window", type=int, default=IDLE_WINDOW,
+                             help="idle clip length in recording frames (0 = longest quiet stretch)")
+            cmd.add_argument("--idle-slow", type=float, default=IDLE_SLOW,
+                             help="display ticks per idle frame (1 = real speed, higher = calmer)")
             cmd.add_argument("--gate-silence", action="store_true",
                              help="hold one resting frame during silence instead of stepping through speech")
             cmd.add_argument("--frontal", action="store_true",
@@ -368,10 +395,12 @@ def main():
         fit(args.source, args.profile, allowlist=allowlist, pose=args.pose)
     elif args.action == "compare":
         preview(args.profile, args.reference, args.output, args.pose_weight, args.trace, frontal=args.frontal, continuous=args.continuous,
-                gate_silence=args.gate_silence)
+                gate_silence=args.gate_silence,
+                idle_window=args.idle_window, idle_slow=args.idle_slow)
     else:
         live(args.profile, args.mic, frontal=args.frontal, continuous=args.continuous,
-             gate_silence=args.gate_silence)
+             gate_silence=args.gate_silence,
+                idle_window=args.idle_window, idle_slow=args.idle_slow)
 
 
 if __name__ == "__main__":

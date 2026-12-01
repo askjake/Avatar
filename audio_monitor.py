@@ -6,6 +6,7 @@ from voice_expression import VoiceExpression
 
 SAMPLE_RATE = 16000
 BLOCK_SIZE = 512
+RING_SAMPLES = 800           # the last 50 ms at 16 kHz, for the recorded avatar
 
 # Base RMS thresholds for level 1 / 2 / 3 (before calibration offset + sensitivity scaling)
 BASE_THRESHOLDS = (0.01, 0.03, 0.08)
@@ -20,6 +21,7 @@ class AudioMonitor:
         self._expression = None
         self._last_block = 0.0
         self._rms = 0.0
+        self._ring = np.zeros(RING_SAMPLES, dtype="float32")
         self._level = 0
         self._cal = None             # list while calibrating
         self._stream = None
@@ -50,6 +52,7 @@ class AudioMonitor:
                 gate = self.baseline + BASE_THRESHOLDS[0] * self.sensitivity
                 self._expression.update(block, SAMPLE_RATE, rms, gate)
             self._rms = rms
+            self._ring = np.concatenate((self._ring, block))[-RING_SAMPLES:]
             if self._cal is not None:
                 self._cal.append(rms)
             self._level = self.level_for(rms)
@@ -58,6 +61,13 @@ class AudioMonitor:
         """Returns (level 0-3, rms, listening). listening = quiet room sound (level 1)."""
         with self._lock:
             return self._level, self._rms, self._level == 1
+
+    def latest_block(self):
+        """The last 50 ms of microphone samples (zeros when the mic has gone quiet or stopped)."""
+        with self._lock:
+            if time.monotonic() - self._last_block > 0.25:
+                return np.zeros(RING_SAMPLES, dtype="float32")
+            return self._ring.copy()
 
     def enable_expressions(self, enabled):
         with self._lock:

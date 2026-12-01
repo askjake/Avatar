@@ -33,3 +33,13 @@ The runner center-crops training footage to 512 square and fits the personal che
 Compare the same held-out take for both engines. Watch individual closures on B/M/P, lip-to-teeth contact on F/V, stillness in pauses, and jumps of the eyes or head. To measure timing for a visible closure, advance the two-column clip frame by frame and subtract the reference closure frame from the generated closure frame. Multiply by 50 ms for the CPU comparison or 40 ms for the neural one. Positive is late. Check several events and mark missing closures separately. A matching container duration alone says nothing about articulation.
 
 For the live path, test from a second Meet client, record a private call with consent and inspect lip releases against the received audio waveform. Initial goals are 20 fps, no accumulated drift, and absolute offset below 150 ms. Report observed numbers and your likeness judgment separately for each mode.
+
+## Smoother head motion (optional)
+
+`fit --pose` also stores each retained frame's face position, scale and angle
+(computed once with `face_alignment`; enrollment only, the live renderer needs
+numpy alone). `compare --pose-weight W` (default 0.1, 0 disables) adds a modest
+penalty for jumping between very different head poses; a clearly better speech
+match still wins. With `--allowlist` the original frame indices are stored, so a
+retained frame after a dropped gap is not treated as the next recorded frame.
+Profiles saved earlier load unchanged and behave as before.

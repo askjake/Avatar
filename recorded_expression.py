@@ -23,16 +23,23 @@ LAYOUT = dict(left_eye=(-0.218, -0.273), right_eye=(0.210, -0.276), mouth=(0.005
 # Box around the pose centre that the warp may touch, as (left, top, right, bottom) in face scales.
 BOX = (-0.55, -0.60, 0.55, 0.55)
 MIN_EXPRESSION = 0.015     # below this the frame is returned untouched (same as the photo avatar)
+DEFAULT_STRENGTH = 1.5      # how much stronger than the photo avatar the smile / frown is drawn
+STRENGTH_RANGE = (0.5, 2.0)  # clamped; measured on the real recording, above ~2 the corners stop moving further
 CACHE_SIZE = 48            # warps kept per recording frame (the idle clip replays the same frames)
 
 
 class RecordedExpression:
     """Applies a signed expression (-1 frown .. +1 smile) to recorded frames."""
 
-    def __init__(self, poses, source_size, out_size):
+    def __init__(self, poses, source_size, out_size, strength=DEFAULT_STRENGTH):
         """poses: (N, 5) array [cx, cy, scale, roll_deg, yaw] in source-image pixels, or None.
         source_size: (width, height) of the recorded images. out_size: (width, height) of the frames."""
         self.poses = None if poses is None else np.asarray(poses, dtype=float)
+        try:
+            strength = float(strength)
+        except (TypeError, ValueError):
+            strength = DEFAULT_STRENGTH
+        self.strength = min(STRENGTH_RANGE[1], max(STRENGTH_RANGE[0], strength if math.isfinite(strength) else DEFAULT_STRENGTH))
         w, h = source_size
         self.out = tuple(out_size)
         # Portrait.frame() fits the recording inside the output with ImageOps.pad (centred, aspect kept).
@@ -104,7 +111,7 @@ class RecordedExpression:
         if pixels.shape[:2] != field.shape:
             return frame
         # Same resampling as photo_avatar.ExpressionWarp.apply, on the already articulated frame.
-        rows = np.clip(warp.rows + abs(expression) * field, 0, pixels.shape[0] - 1)
+        rows = np.clip(warp.rows + abs(expression) * self.strength * field, 0, pixels.shape[0] - 1)
         low = rows.astype(np.intp)
         frac = (rows - low).astype(np.float32)[..., None]
         high = np.minimum(low + 1, pixels.shape[0] - 1)

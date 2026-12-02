@@ -5,7 +5,7 @@ from PIL import Image
 
 from avatar_renderer import W, H
 from recorded_avatar import Portrait
-from recorded_expression import RecordedExpression
+from recorded_expression import DEFAULT_STRENGTH, RecordedExpression
 
 
 class RecordedAvatarRenderer:
@@ -32,7 +32,8 @@ class RecordedAvatarRenderer:
             a, b = self.model.offsets[:2]
             with Image.open(BytesIO(self.model.jpeg[a:b].tobytes())) as first:
                 size = first.size
-            expression = RecordedExpression(self.model.poses, size, (W, H))
+            expression = RecordedExpression(self.model.poses, size, (W, H),
+                                            cfg.get("expression_strength", DEFAULT_STRENGTH))
             if expression.usable:
                 self.expression = expression
             else:

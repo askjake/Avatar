@@ -16,6 +16,7 @@ DEFAULTS = {
     "sensitivity": 1.0,        # threshold multiplier, 0.5 .. 2.0
     "style": "cartoon",        # "cartoon" (drawn face) or "photo" (cut-out of your own head)
     "voice_expressions": True,
+    "expression_strength": 1.5,   # recorded avatar: how strongly smiles / frowns show (0.5 subtle .. 2 max)
     "photo": "bike",           # which photo profile to use when style == "photo"
     "recorded": False,         # True = play the recording-trained avatar (tray menu toggles it)
     "recorded_profile": os.path.join(os.path.expanduser("~"), "AvatarCam_private", "pose-run", "jake_hp_frontal.npz"),

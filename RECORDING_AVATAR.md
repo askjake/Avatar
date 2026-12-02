@@ -54,6 +54,8 @@ voice, learned over the first second or so of speech, and it fades back to neutr
 - The eyes and mouth are placed from each frame's stored face pose (`recorded_expression.py`), then the same
   displacement fields as the photo avatar are applied in a small box around the face (about 1 ms per frame).
 - Turn it off with `"voice_expressions": false` in `avatarcam_settings.json` (it is on by default).
+- `"expression_strength"` (default 1.5, range 0.5 to 2) scales how far the mouth corners and brows move on the
+  recorded avatar. Raise it if the emotion is too faint on camera, lower it if it looks pulled.
 - Layout numbers come from the HP-camera profile. If you enroll with a different camera or framing, run
   `.venv-avatar312\Scripts\python.exe measure_recorded_layout.py` and paste its `LAYOUT = ...` line into
   `recorded_expression.py`.

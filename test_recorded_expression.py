@@ -127,6 +127,39 @@ class RecordedExpressionTest(unittest.TestCase):
         self.assertIs(self.expr.apply(frame, 999, 1.0), frame)      # index out of range
 
 
+class ExpressionStrengthTest(unittest.TestCase):
+    def displacement(self, strength, value=1.0):
+        expr = RecordedExpression(np.array([FACE], dtype=float), SOURCE, (W, H), strength)
+        lm = expr.landmarks(0)
+        frame = ramp_frame(steep_at=lm["mouth"][1])
+        x, y = int(lm["mouth"][0] + lm["mouth_hw"] * 0.9), int(lm["mouth"][1])
+        return (int(expr.apply(frame, 0, value)[y, x, 0]) - int(frame[y, x, 0])) / 1.5      # rows moved (1.5 grey per row)
+
+    def test_default_strength_is_one_and_a_half(self):
+        self.assertEqual(RecordedExpression(np.array([FACE], dtype=float), SOURCE, (W, H)).strength, 1.5)
+
+    def test_a_higher_strength_moves_the_mouth_corners_further(self):
+        low, mid, high = self.displacement(0.5), self.displacement(1.0), self.displacement(2.0)
+        self.assertGreater(mid, low * 1.3)
+        self.assertGreater(high, mid * 1.3)
+        self.assertLess(self.displacement(1.5, -1.0), -low)
+
+    def test_bad_or_extreme_strengths_are_clamped_not_fatal(self):
+        build = lambda s: RecordedExpression(np.array([FACE], dtype=float), SOURCE, (W, H), s).strength
+        self.assertEqual(build(99), 2.0)
+        self.assertEqual(build(0), 0.5)
+        self.assertEqual(build(-2), 0.5)
+        for bad in (None, "strong", float("nan"), float("inf")):
+            self.assertEqual(build(bad), 1.5 if bad != float("inf") else 1.5)
+
+    def test_renderer_reads_the_setting_from_the_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(recorded_profile(directory))
+            self.assertEqual(RecordedAvatarRenderer(dict(recorded_profile=path)).expression.strength, 1.5)
+            self.assertEqual(RecordedAvatarRenderer(dict(recorded_profile=path, expression_strength=1.8)).expression.strength, 1.8)
+            self.assertEqual(config.DEFAULTS["expression_strength"], 1.5)
+
+
 class RecordedRendererExpressionTest(unittest.TestCase):
     def test_renderer_applies_voice_emotion_without_corrupting_the_cached_frame(self):
         with tempfile.TemporaryDirectory() as directory:

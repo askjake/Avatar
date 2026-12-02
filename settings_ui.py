@@ -4,7 +4,7 @@ from tkinter import ttk, colorchooser, filedialog, messagebox
 from pathlib import Path
 import uuid
 from landmarks import detect, open_photo
-from config import SKIN_PRESETS, HAIR_PRESETS
+from config import SKIN_PRESETS, HAIR_PRESETS, resolve_mic
 
 
 def list_mics():
@@ -15,6 +15,27 @@ def list_mics():
                 if d["max_input_channels"] > 0]
     except Exception:
         return []
+
+
+def _device_name(index):
+    try:
+        import sounddevice as sd
+        return sd.query_devices(index)["name"]
+    except Exception:
+        return ""
+
+
+def mic_settings(cfg, mics, selected, shown, name_of=None):
+    """The mic_device / mic_name pair to save from the Settings window.
+
+    mic_name outranks mic_device when the app picks its input (config.resolve_mic), so choosing a mic must
+    set both. If the choice is the one the window opened on, both are kept exactly as they were."""
+    if selected == shown:
+        return dict(mic_device=cfg["mic_device"], mic_name=cfg.get("mic_name", ""))
+    index = mics[selected][1]
+    if index is None:                                   # "System default"
+        return dict(mic_device=None, mic_name="")
+    return dict(mic_device=index, mic_name=(name_of or _device_name)(index))
 
 
 def show_settings(cfg, start_label="Start AvatarCam"):
@@ -108,7 +129,8 @@ def show_settings(cfg, start_label="Start AvatarCam"):
     ttk.Label(root, text="Microphone:").grid(row=5, column=0, sticky="w", **pad)
     mics = [("System default", None)] + list_mics()
     labels = [m[0] for m in mics]
-    cur = next((i for i, m in enumerate(mics) if m[1] == cfg["mic_device"]), 0)
+    in_use = resolve_mic(cfg)                           # what the app really listens to (mic_name wins over mic_device)
+    cur = next((i for i, m in enumerate(mics) if m[1] == in_use), 0)
     mic_var = tk.StringVar(value=labels[cur])
     ttk.Combobox(root, textvariable=mic_var, values=labels, state="readonly", width=40).grid(
         row=5, column=1, columnspan=2, sticky="w", **pad)
@@ -134,7 +156,7 @@ def show_settings(cfg, start_label="Start AvatarCam"):
         photo_key = pkeys[plabels.index(photo_var.get())] if photo_var.get() in plabels else cfg.get("photo", "bike")
         result.update(cfg)
         result.update(portrait_pose=pose.get(), voice_expressions=expression_var.get(), name=name_var.get().strip(), skin=state["skin"], hair=state["hair"],
-                      background=state["background"], mic_device=mics[sel][1], sensitivity=float(sens.get()),
+                      background=state["background"], sensitivity=float(sens.get()), **mic_settings(cfg, mics, sel, cur),
                       style="photo" if style_var.get().startswith("Photo") else "cartoon", photo=photo_key)
         root.destroy()
 

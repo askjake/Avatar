@@ -43,3 +43,17 @@ penalty for jumping between very different head poses; a clearly better speech
 match still wins. With `--allowlist` the original frame indices are stored, so a
 retained frame after a dropped gap is not treated as the next recorded frame.
 Profiles saved earlier load unchanged and behave as before.
+
+## Voice emotion
+
+The recorded avatar also reacts to how you sound, like the photo avatar: a rising, louder voice lifts the
+corners of the mouth (smile) and a falling, softer voice drops them (frown). It is relative to your own
+voice, learned over the first second or so of speech, and it fades back to neutral in silence.
+
+- It rides on top of the recorded frame that is playing, so speech and blinks are unaffected.
+- The eyes and mouth are placed from each frame's stored face pose (`recorded_expression.py`), then the same
+  displacement fields as the photo avatar are applied in a small box around the face (about 1 ms per frame).
+- Turn it off with `"voice_expressions": false` in `avatarcam_settings.json` (it is on by default).
+- Layout numbers come from the HP-camera profile. If you enroll with a different camera or framing, run
+  `.venv-avatar312\Scripts\python.exe measure_recorded_layout.py` and paste its `LAYOUT = ...` line into
+  `recorded_expression.py`.

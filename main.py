@@ -36,10 +36,18 @@ class App:
                 print("Recorded avatar failed (%s) - using the normal style." % e)
         return make_renderer(cfg)
 
+    def wants_expressions(self, renderer, cfg):
+        """Voice emotion runs for the photo avatar and for a recorded avatar that can show it."""
+        if not cfg.get("voice_expressions", True):
+            return False
+        if isinstance(renderer, PhotoAvatarRenderer):
+            return True
+        return (RecordedAvatarRenderer is not None and isinstance(renderer, RecordedAvatarRenderer)
+                and renderer.expression is not None)
+
     def set_renderer(self, cfg):
         self.renderer = self.build_renderer(cfg)
-        self.audio.enable_expressions(isinstance(self.renderer, PhotoAvatarRenderer)
-                                      and cfg.get("voice_expressions", True))
+        self.audio.enable_expressions(self.wants_expressions(self.renderer, cfg))
 
     def recorded_active(self):
         """True while the recorded avatar is what is on screen (not merely configured)."""
@@ -58,15 +66,15 @@ class App:
             self.status = "Mic error" if self.audio.error else "Running"
         with self.render_lock:
             self.renderer = renderer
-            self.audio.enable_expressions(isinstance(renderer, PhotoAvatarRenderer)
-                                          and new.get("voice_expressions", True))
+            self.audio.enable_expressions(self.wants_expressions(renderer, new))
         self.cfg = new
         config.save_config(new)
 
     def frame(self):
         with self.render_lock:
             if self.recorded_active():
-                return self.renderer.render(self.audio.latest_block())
+                _, pose = self.audio.get_portrait_state()      # voice emotion: -1 frown .. +1 smile (0 when off)
+                return self.renderer.render(self.audio.latest_block(), expression=pose)
             if isinstance(self.renderer, PhotoAvatarRenderer):
                 level, pose = self.audio.get_portrait_state()
                 return self.renderer.render(level, expression=pose)

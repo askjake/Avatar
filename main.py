@@ -1,6 +1,7 @@
 """main.py - AvatarCam entry point: settings window -> audio + render threads -> tray."""
 import threading
 import config
+import profiles
 from audio_monitor import AudioMonitor
 from photo_avatar import PhotoAvatarRenderer, make_renderer
 try:
@@ -53,6 +54,42 @@ class App:
         """True while the recorded avatar is what is on screen (not merely configured)."""
         return RecordedAvatarRenderer is not None and isinstance(self.renderer, RecordedAvatarRenderer)
 
+    def refresh_menu(self):
+        """Rebuild the tray menu so check marks follow the avatar on screen."""
+        if self.icon is not None:
+            try:
+                self.icon.update_menu()
+            except Exception:
+                pass
+
+    def profile_entries(self):
+        return profiles.find_profiles(self.cfg.get("recorded_profiles_dir") or profiles.default_dir(),
+                                      current=self.cfg.get("recorded_profile"))
+
+    def is_profile_active(self, path):
+        return self.recorded_active() and profiles.same_file(path, self.cfg.get("recorded_profile"))
+
+    def select_profile(self, path):
+        """Play the recorded avatar from `path`. If it cannot load, keep what is on screen and the saved settings."""
+        if self.is_profile_active(path):
+            return True
+        old = self.status
+        self.status = "Loading recorded avatar"
+        new = dict(self.cfg, recorded=True, recorded_profile=str(path))
+        renderer = self.build_renderer(new)          # loading takes a second or two; frames keep flowing
+        if not (RecordedAvatarRenderer is not None and isinstance(renderer, RecordedAvatarRenderer)):
+            self.status = "Recorded avatar unavailable (see console)"
+            self.refresh_menu()
+            return False
+        with self.render_lock:
+            self.renderer = renderer
+            self.audio.enable_expressions(self.wants_expressions(renderer, new))
+        self.cfg = new
+        config.save_config(new)
+        self.status = "Mic error" if self.audio.error else ("Running" if old == "Loading recorded avatar" or old.startswith("Recorded avatar") else old)
+        self.refresh_menu()
+        return True
+
     def toggle_recorded(self):
         want = not self.recorded_active()
         old = self.status
@@ -69,6 +106,7 @@ class App:
             self.audio.enable_expressions(self.wants_expressions(renderer, new))
         self.cfg = new
         config.save_config(new)
+        self.refresh_menu()
 
     def frame(self):
         with self.render_lock:
@@ -144,7 +182,10 @@ def main():
                           lambda: threading.Thread(target=app.open_settings, daemon=True).start(),
                           app.recalibrate, app.quit, cfg["skin"], cfg["hair"],
                           is_recorded=app.recorded_active,
-                          on_recorded=lambda: threading.Thread(target=app.toggle_recorded, daemon=True).start())
+                          on_recorded=lambda: threading.Thread(target=app.toggle_recorded, daemon=True).start(),
+                          profiles=app.profile_entries, is_profile=app.is_profile_active,
+                          on_profile=lambda path: threading.Thread(target=app.select_profile, args=(path,),
+                                                                   daemon=True).start())
     app.icon.run()                      # blocks until Quit
 
 

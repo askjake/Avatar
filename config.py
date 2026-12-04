@@ -20,6 +20,7 @@ DEFAULTS = {
     "photo": "bike",           # which photo profile to use when style == "photo"
     "recorded": False,         # True = play the recording-trained avatar (tray menu toggles it)
     "recorded_profile": os.path.join(os.path.expanduser("~"), "AvatarCam_private", "pose-run", "jake_hp_frontal.npz"),
+    "recorded_profiles_dir": os.path.join(os.path.expanduser("~"), "AvatarCam_private"),  # tray lists *.npz in here
     "mic_name": "",            # optional part of an input name, e.g. "G733"; used instead of mic_device when found
 }
 

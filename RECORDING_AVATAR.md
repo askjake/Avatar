@@ -59,3 +59,38 @@ voice, learned over the first second or so of speech, and it fades back to neutr
 - Layout numbers come from the HP-camera profile. If you enroll with a different camera or framing, run
   `.venv-avatar312\Scripts\python.exe measure_recorded_layout.py` and paste its `LAYOUT = ...` line into
   `recorded_expression.py`.
+
+## More profiles and longer recordings
+
+You can keep several recorded avatars and switch between them from the tray: **Recorded avatar profile**
+lists every pose-enabled `.npz` under `recorded_profiles_dir` (default `%USERPROFILE%\AvatarCam_private`,
+including subfolders). Pick one to switch; **Refresh list** picks up new files. A profile that fails to load
+leaves the current avatar on screen and your settings unchanged.
+
+`recorded_avatar.py fit` now takes `--max-seconds` (default 90 as before; `0` = the whole recording), so a
+longer session gives the matcher more mouth shapes and head poses. Budget about 0.6 MB of profile per second.
+
+### Train on a GPU machine
+
+`train_profile_remote.ps1` uploads a recording to a private temp folder on a machine you can SSH to, runs
+`fit --pose` there with this checkout's code, copies the profile into `AvatarCam_private\profiles`, and deletes
+the remote folder (keep it with `-KeepRemote`):
+
+```powershell
+.\train_profile_remote.ps1 -RemoteHost montjac@10.79.85.35 `
+    -RemotePython /home/montjac/miniconda3/envs/mimictalk/bin/python `
+    -Source "$env:USERPROFILE\AvatarCam_private\recordings\session2.mp4" -Name jake_session2
+```
+
+Use `-RemoteSource /path/on/remote.mp4` instead of `-Source` for a video already there, and `-MaxSeconds 300`
+to cap the length. On the 3090 pose fitting runs at roughly 7 frames/s on the first run (the model compiles
+once), so a 5-minute recording takes about 15 minutes.
+
+### Recording checklist for a better profile
+
+- Only you, filmed with the camera and headset you will use live; same lighting and framing as enrollment.
+- 3-5 minutes: mix normal talking, questions, laughing, emphasis, short pauses and a few 5-10 s silences.
+- Face the camera with your head centered; small natural movement is fine, turning away is wasted frames.
+- Audio from your own microphone, synchronized with the video, no music and no second voice.
+- Footage of other people talking (interviews, shows) is not suitable: the matcher would learn their voice and
+  face, and the avatar must only ever be you.

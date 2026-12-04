@@ -21,7 +21,9 @@ def ffmpeg(*args):
 
 
 def audio_blocks(path, seconds):
-    pcm = ffmpeg("-i", path, "-t", seconds, "-map", "0:a:0", "-af",
+    """Mono 16 kHz blocks of HOP samples. seconds: how much to read; 0 or None = the whole file."""
+    limit = ["-t", seconds] if seconds else []
+    pcm = ffmpeg("-i", path, *limit, "-map", "0:a:0", "-af",
                  "aresample=16000:async=1:first_pts=0", "-ac", 1,
                  "-f", "f32le", "-")
     samples = np.frombuffer(pcm, dtype="<f4")
@@ -36,7 +38,10 @@ def signature(samples):
     return np.append(bands - bands.mean(), loudness * 2)
 
 
-def fit(source, dest, allowlist=None, pose=False):
+MAX_SECONDS = 90  # default enrollment length; fit(..., max_seconds=0) uses the whole recording
+
+
+def fit(source, dest, allowlist=None, pose=False, max_seconds=MAX_SECONDS):
     """Learn a profile from synchronized audio/video.
 
     allowlist, if given, is an iterable of original paired-frame indices
@@ -52,13 +57,16 @@ def fit(source, dest, allowlist=None, pose=False):
     face_alignment, enrollment only) so playback can prefer smooth head motion.
     The original frame indices are always stored with an allowlist, so playback
     knows which retained frames were truly adjacent in the recording.
+
+    max_seconds limits how much of the recording is used (default 90, as before); 0 uses all of it.
+    A profile holds every kept frame as JPEG, about 0.6 MB per second of 640-wide video.
     """
     if dest.exists():
         raise ValueError("Choose a new profile filename")
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         folder = Path(tmp)
-        blocks = audio_blocks(source, 90)
-        ffmpeg("-i", source, "-t", 90, "-map", "0:v:0", "-an", "-vf",
+        blocks = audio_blocks(source, max_seconds)
+        ffmpeg("-i", source, *(["-t", max_seconds] if max_seconds else []), "-map", "0:v:0", "-an", "-vf",
                "fps=20:start_time=0,scale=640:480:force_original_aspect_ratio=decrease,setsar=1",
                "-q:v", 4, folder / "%05d.jpg")
         files = sorted(folder.glob("*.jpg"))
@@ -97,6 +105,12 @@ def fit(source, dest, allowlist=None, pose=False):
                 dest.unlink()
                 raise
     print(f"Learned {count} paired speech/video frames ({count/FPS:.1f}s)")
+    if pose:
+        p = extra["pose"]
+        frontal = int(np.count_nonzero(np.isfinite(p).all(axis=1) & (p[:, 2] > 0)
+                                       & (np.abs(p[:, 3]) <= FRONTAL_MAX_ROLL) & (np.abs(p[:, 4]) <= FRONTAL_MAX_YAW)))
+        print(f"Face found in {int(np.isfinite(p).all(axis=1).sum())}/{count} frames; "
+              f"{frontal} ({100 * frontal / max(count, 1):.0f}%) are front-facing enough for the tray app")
 
 
 FRONTAL_MAX_YAW = 0.20  # normalized nose offset, not an angle in degrees
@@ -384,6 +398,8 @@ def main():
                              help="head-motion continuity strength (0 disables; needs a profile fitted with --pose)")
             cmd.add_argument("--trace", type=Path, default=None, help="write chosen profile frame indices as JSON")
         if name == "fit":
+            cmd.add_argument("--max-seconds", type=float, default=MAX_SECONDS,
+                             help="use at most this much of the recording (default 90; 0 = all of it)")
             cmd.add_argument("--pose", action="store_true",
                              help="store face pose per frame for smoother head motion (needs face_alignment)")
             cmd.add_argument("--allowlist", type=Path, default=None,
@@ -392,7 +408,7 @@ def main():
     args = parser.parse_args()
     if args.action == "fit":
         allowlist = json.loads(args.allowlist.read_text()) if args.allowlist else None
-        fit(args.source, args.profile, allowlist=allowlist, pose=args.pose)
+        fit(args.source, args.profile, allowlist=allowlist, pose=args.pose, max_seconds=args.max_seconds)
     elif args.action == "compare":
         preview(args.profile, args.reference, args.output, args.pose_weight, args.trace, frontal=args.frontal, continuous=args.continuous,
                 gate_silence=args.gate_silence,

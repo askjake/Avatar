@@ -83,8 +83,16 @@ the remote folder (keep it with `-KeepRemote`):
 ```
 
 Use `-RemoteSource /path/on/remote.mp4` instead of `-Source` for a video already there, and `-MaxSeconds 300`
-to cap the length. On the 3090 pose fitting runs at roughly 7 frames/s on the first run (the model compiles
-once), so a 5-minute recording takes about 15 minutes.
+to cap the length.
+
+Face pose is computed on every CUDA GPU at once: the frames are split into one contiguous chunk per GPU
+and put back in order. Set `AVATARCAM_GPUS` on the remote (`0`, `0,1` or `cpu`) to choose. Clips under
+about 400 frames (20 s) use one GPU, since a second one costs more to start than it saves. On the 3090
+box a single GPU does about 23 frames/s and both together about 33 frames/s on a 25 s clip (more on long
+ones, where start-up matters less), so a 5-minute recording takes roughly 3-4 minutes of pose work.
+
+The model is not compiled (`torch.compile`): face_alignment 1.5 cannot cache the compiled model on
+PyTorch below 2.6 and printed "Failed to save compile cache" while recompiling on every run.
 
 ### Recording checklist for a better profile
 
